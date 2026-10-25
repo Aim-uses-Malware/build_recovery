@@ -1,0 +1,146 @@
+name: Build Mu-Silicium UEFI
+
+# Put this file at .github/workflows/build-uefi.yml in your repo,
+# then run it from the Actions tab (Run workflow).
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "Device codename (must match Resources/Configs/<codename>.toml)"
+        required: true
+        type: string
+      model:
+        description: "Device model number (-m). Keep 0 unless the device has several models"
+        required: false
+        default: "0"
+        type: string
+      release:
+        description: "Build type (-r)"
+        required: false
+        default: RELEASE
+        type: choice
+        options:
+          - RELEASE
+          - DEBUG
+      secureboot:
+        description: "Enable Secure Boot (-s)"
+        required: false
+        default: false
+        type: boolean
+      repo:
+        description: "Mu-Silicium repository to build (use your fork if you have one)"
+        required: false
+        default: "https://github.com/Project-Silicium/Mu-Silicium.git"
+        type: string
+      ref:
+        description: "Branch, tag or commit to build"
+        required: false
+        default: "main"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mu-silicium-${{ inputs.device }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      # setup_env.sh installs pip packages; this avoids PEP 668 "externally-managed" errors
+      PIP_BREAK_SYSTEM_PACKAGES: "1"
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Free up disk space (source tree alone is ~5 GB)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo apt-get clean
+          df -h /
+
+      - name: Set up Python (build_uefi.py needs 3.11+ for tomllib)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Clone Mu-Silicium (recursive, as in Building.md)
+        env:
+          REPO: ${{ inputs.repo }}
+          REF: ${{ inputs.ref }}
+        run: |
+          git clone "$REPO" --recursive Mu-Silicium
+          cd Mu-Silicium
+          git checkout "$REF"
+          git submodule update --init --recursive
+
+      - name: Check that the device exists
+        working-directory: Mu-Silicium
+        env:
+          DEVICE: ${{ inputs.device }}
+        run: |
+          # build_uefi.py needs Resources/Configs/<device>.toml and Platforms/**/<device>Pkg
+          if [ ! -f "Resources/Configs/${DEVICE}.toml" ]; then
+            echo "::error::No config for '${DEVICE}'. Available codenames:"
+            ls Resources/Configs | sed 's/\.toml$//' | column -c 120
+            exit 1
+          fi
+          if ! find Platforms -maxdepth 3 -type d -name "${DEVICE}Pkg" | grep -q .; then
+            echo "::error::No ${DEVICE}Pkg folder under Platforms/"
+            exit 1
+          fi
+          echo "Found config and package for ${DEVICE}"
+
+      - name: Install dependencies
+        working-directory: Mu-Silicium
+        run: |
+          chmod +x setup_env.sh
+          ./setup_env.sh -p apt
+          # setup_env.sh may run pip under sudo (system Python); make sure the
+          # Python used by the build also has the pip requirements (e.g. coloredlogs)
+          python3 -m pip install -r pip-requirements.txt
+
+      - name: Build UEFI
+        working-directory: Mu-Silicium
+        env:
+          DEVICE: ${{ inputs.device }}
+          MODEL: ${{ inputs.model }}
+          RELEASE: ${{ inputs.release }}
+          SECUREBOOT: ${{ inputs.secureboot }}
+        run: |
+          set -o pipefail
+          args=(-d "$DEVICE" -m "$MODEL" -r "$RELEASE")
+          if [ "$SECUREBOOT" = "true" ]; then args+=(-s); fi
+          python3 build_uefi.py "${args[@]}" 2>&1 | tee ../build.log
+
+      - name: Collect build output
+        working-directory: Mu-Silicium
+        run: |
+          # build_uefi.py writes Mu-<device>[-<model>].img or .bin into the repo root
+          shopt -s nullglob
+          files=(Mu-*.img Mu-*.bin)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::Build finished but no Mu-*.img / Mu-*.bin was produced"
+            exit 1
+          fi
+          mkdir -p ../out
+          cp -v "${files[@]}" ../out/
+          ls -lh ../out
+
+      - name: Upload UEFI image
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mu-${{ inputs.device }}-${{ inputs.release }}-UEFI
+          path: out/
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ inputs.device }}
+          path: build.log
+          if-no-files-found: ignore

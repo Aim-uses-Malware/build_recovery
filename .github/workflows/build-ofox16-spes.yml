@@ -1,0 +1,235 @@
+name: Build OrangeFox (spes/spesn)
+
+on:
+  workflow_dispatch:
+    inputs:
+      device_tree_repo:
+        description: Public GitHub repository containing the device tree (owner/repo)
+        required: true
+        type: string
+        default: Aim-uses-Malware/device_xiaomi_spes-Orangefox
+      device_tree_branch:
+        description: Device tree branch to build
+        required: true
+        type: string
+        default: fox-16.0
+      maintainer:
+        description: Maintainer name shown in the recovery build
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: orangefox-spes-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build fox_16.0 for spes/spesn
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    env:
+      DEVICE: spes
+      MANIFEST_BRANCH: fox_16.0
+    steps:
+      - name: Reclaim runner space and configure swap
+        id: workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'Disk space before cleanup:'
+          df -h
+
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/share/swift \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/lib/node_modules \
+            /usr/local/share/powershell \
+            /usr/share/miniconda \
+            /usr/local/google-cloud-sdk \
+            /usr/local/aws-cli \
+            /opt/az \
+            /usr/local/share/boost \
+            /usr/local/share/chromium || true
+          sudo apt-get clean || true
+
+          avail_gb() {
+            df -BG --output=avail "$1" 2>/dev/null | tail -n 1 | tr -dc '0-9' || echo 0
+          }
+          MNT_AVAIL="$(avail_gb /mnt)"
+          ROOT_AVAIL="$(avail_gb /)"
+          if [ "${MNT_AVAIL:-0}" -ge "${ROOT_AVAIL:-0}" ]; then
+            BUILD_BASE=/mnt/orangefox
+            SWAP_DIR=/
+            SWAP_AVAIL="${ROOT_AVAIL:-0}"
+          else
+            BUILD_BASE="${RUNNER_TEMP}/orangefox"
+            SWAP_DIR=/mnt
+            SWAP_AVAIL="${MNT_AVAIL:-0}"
+          fi
+          mkdir -p "${BUILD_BASE}/src" "${BUILD_BASE}/out" "${BUILD_BASE}/tmp"
+          sudo chown -R "$(id -u):$(id -g)" "${BUILD_BASE}"
+
+          # Android builds can exceed the runner's RAM. Put swap on the other mount.
+          if [ "${SWAP_AVAIL:-0}" -ge 14 ] && ! swapon --show --noheadings | grep -q .; then
+            SWAP_FILE="${SWAP_DIR%/}/orangefox.swapfile"
+            sudo fallocate -l 12G "${SWAP_FILE}" || sudo dd if=/dev/zero of="${SWAP_FILE}" bs=1M count=12288 status=none
+            sudo chmod 600 "${SWAP_FILE}"
+            sudo mkswap "${SWAP_FILE}"
+            sudo swapon "${SWAP_FILE}"
+          fi
+          sudo sysctl -w vm.swappiness=20 || true
+          echo "build_dir=${BUILD_BASE}/src" >> "${GITHUB_OUTPUT}"
+          echo "out_dir=${BUILD_BASE}/out" >> "${GITHUB_OUTPUT}"
+          echo "tmp_dir=${BUILD_BASE}/tmp" >> "${GITHUB_OUTPUT}"
+          echo 'Disk space and memory after setup:'
+          df -h
+          free -h
+
+      - name: Install Android build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            aria2 bc bison build-essential ccache cpio curl flex \
+            g++-multilib gcc-multilib git git-lfs gnupg gperf \
+            lib32ncurses5-dev lib32z1-dev libc6-dev-i386 libelf-dev \
+            libgl1-mesa-dev liblz4-tool libncurses5 libssl-dev libx11-dev \
+            libxml2 libxml2-utils lz4 lzop ninja-build pngcrush python3 \
+            python-is-python3 rsync squashfs-tools unzip xsltproc zip \
+            zlib1g-dev zstd
+          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+          sudo chmod 755 /usr/local/bin/repo
+          git config --global user.name 'OrangeFox CI'
+          git config --global user.email 'ci@localhost'
+          git config --global color.ui false
+
+      - name: Clone device tree
+        env:
+          DEVICE_TREE_REPO: ${{ inputs.device_tree_repo }}
+          DEVICE_TREE_BRANCH: ${{ inputs.device_tree_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "${DEVICE_TREE_REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "device_tree_repo must be in owner/repo format" >&2
+            exit 1
+          fi
+          if [[ ! "${DEVICE_TREE_BRANCH}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "Invalid device_tree_branch '${DEVICE_TREE_BRANCH}'" >&2
+            exit 1
+          fi
+          git clone --depth=1 --branch "${DEVICE_TREE_BRANCH}" \
+            "https://github.com/${DEVICE_TREE_REPO}.git" \
+            "${GITHUB_WORKSPACE}/device_tree"
+
+      - name: Sync OrangeFox fox_16.0 sources
+        env:
+          BUILD_DIR: ${{ steps.workspace.outputs.build_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${BUILD_DIR}"
+          repo init --depth=1 -u https://gitlab.com/OrangeFox/Manifest.git -b "${MANIFEST_BRANCH}"
+          repo sync -c -j"$(nproc)" --no-clone-bundle --no-tags
+          # This run builds from the synced checkout only; discard repo metadata for space.
+          rm -rf "${BUILD_DIR}/.repo"
+          df -h
+
+      - name: Stage spes tree and kernel
+        env:
+          BUILD_DIR: ${{ steps.workspace.outputs.build_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${BUILD_DIR}/device/xiaomi/spes" "${BUILD_DIR}/kernel/xiaomi"
+          rsync -a --exclude='.git' --exclude='.github' \
+            "${GITHUB_WORKSPACE}/device_tree/" "${BUILD_DIR}/device/xiaomi/spes/"
+          git clone --depth=1 --branch main-a16-sm8250-base \
+            https://github.com/muralivijay/kernel_xiaomi_spes.git \
+            "${BUILD_DIR}/kernel/xiaomi/spes"
+
+      - name: Build recovery image
+        env:
+          BUILD_DIR: ${{ steps.workspace.outputs.build_dir }}
+          OUT_DIR: ${{ steps.workspace.outputs.out_dir }}
+          TMP_DIR: ${{ steps.workspace.outputs.tmp_dir }}
+          INPUT_MAINTAINER: ${{ inputs.maintainer }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${BUILD_DIR}"
+          export LC_ALL=C.UTF-8
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export FOX_BUILD_DEVICE="${DEVICE}"
+          export FOX_BUILD_TYPE=Unofficial
+          export OF_MAINTAINER="${INPUT_MAINTAINER:-${GITHUB_REPOSITORY_OWNER}}"
+          export OUT_DIR TMPDIR="${TMP_DIR}" TEMP="${TMP_DIR}" TMP="${TMP_DIR}"
+          export _JAVA_OPTIONS=-Xmx4g
+          export GOMEMLIMIT=11GiB GOGC=50 GOMAXPROCS=2
+
+          # envsetup/lunch use unset variables internally.
+          set +u
+          source build/envsetup.sh
+          lunch twrp_spes-bp2a-eng
+          set -u
+
+          NPROC="$(nproc)"
+          if [ "${NPROC}" -le 4 ]; then
+            BUILD_JOBS=2
+          else
+            BUILD_JOBS=$((NPROC - 1))
+          fi
+          echo "Building with ${BUILD_JOBS} jobs"
+          mka -j"${BUILD_JOBS}" adbd recoveryimage 2>&1 | tee "${GITHUB_WORKSPACE}/build.log"
+
+      - name: Collect image and checksums
+        id: package
+        env:
+          OUT_DIR: ${{ steps.workspace.outputs.out_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET_OUT="${OUT_DIR}/target/product/spes"
+          ARTIFACT_DIR="${GITHUB_WORKSPACE}/artifacts"
+          mkdir -p "${ARTIFACT_DIR}"
+          shopt -s nullglob
+          FILES=("${TARGET_OUT}"/OrangeFox-*.img "${TARGET_OUT}"/OrangeFox-*.zip "${TARGET_OUT}"/OrangeFox-*.md5)
+          if [ "${#FILES[@]}" -eq 0 ] && [ -f "${TARGET_OUT}/recovery.img" ]; then
+            FILES=("${TARGET_OUT}/recovery.img")
+          fi
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "No OrangeFox or recovery image found in ${TARGET_OUT}" >&2
+            exit 1
+          fi
+          cp -p "${FILES[@]}" "${ARTIFACT_DIR}/"
+          cd "${ARTIFACT_DIR}"
+          shopt -s nullglob
+          PAYLOADS=(OrangeFox-*.img OrangeFox-*.zip OrangeFox-*.md5 recovery.img)
+          sha256sum "${PAYLOADS[@]}" > SHA256SUMS.txt
+          md5sum "${PAYLOADS[@]}" > MD5SUMS.txt
+          ls -lh
+
+      - name: Upload recovery artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrangeFox-spes-${{ github.run_number }}-${{ github.sha }}
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Upload build log if the job fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrangeFox-spes-build-log-${{ github.run_number }}
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7

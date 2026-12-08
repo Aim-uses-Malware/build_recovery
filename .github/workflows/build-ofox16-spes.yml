@@ -72,8 +72,9 @@ jobs:
             SWAP_DIR=/mnt
             SWAP_AVAIL="${MNT_AVAIL:-0}"
           fi
-          mkdir -p "${BUILD_BASE}/src" "${BUILD_BASE}/out" "${BUILD_BASE}/tmp"
+          sudo mkdir -p "${BUILD_BASE}/src" "${BUILD_BASE}/out" "${BUILD_BASE}/tmp"
           sudo chown -R "$(id -u):$(id -g)" "${BUILD_BASE}"
+          test -w "${BUILD_BASE}"
 
           # Android builds can exceed the runner's RAM. Put swap on the other mount.
           if [ "${SWAP_AVAIL:-0}" -ge 14 ] && ! swapon --show --noheadings | grep -q .; then

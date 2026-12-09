@@ -149,12 +149,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "${BUILD_DIR}/device/xiaomi/spes" "${BUILD_DIR}/kernel/xiaomi"
+          mkdir -p "${BUILD_DIR}/device/xiaomi/spes" "${BUILD_DIR}/kernel/xiaomi" "${BUILD_DIR}/hardware/qcom-caf"
           rsync -a --exclude='.git' --exclude='.github' \
             "${GITHUB_WORKSPACE}/device_tree/" "${BUILD_DIR}/device/xiaomi/spes/"
           git clone --depth=1 --branch main-a16-sm8250-base \
             https://github.com/muralivijay/kernel_xiaomi_spes.git \
             "${BUILD_DIR}/kernel/xiaomi/spes"
+          git clone --depth=1 --branch lineage-23.2-caf \
+            https://github.com/LineageOS/android_hardware_qcom_bootctrl.git \
+            "${BUILD_DIR}/hardware/qcom-caf/bootctrl"
 
       - name: Build recovery image
         env:

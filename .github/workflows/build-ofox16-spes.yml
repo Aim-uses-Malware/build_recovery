@@ -13,11 +13,6 @@ on:
         required: true
         type: string
         default: fox-16.0
-      maintainer:
-        description: Maintainer name shown in the recovery build
-        required: false
-        type: string
-        default: ''
 
 permissions:
   contents: read
@@ -176,7 +171,6 @@ jobs:
           OUT_DIR: ${{ steps.workspace.outputs.out_dir }}
           TMP_DIR: ${{ steps.workspace.outputs.tmp_dir }}
           CCACHE_DIR: ${{ steps.workspace.outputs.ccache_dir }}
-          INPUT_MAINTAINER: ${{ inputs.maintainer }}
         shell: bash
         run: |
           set -euo pipefail
@@ -185,10 +179,10 @@ jobs:
           export ALLOW_MISSING_DEPENDENCIES=true
           export FOX_BUILD_DEVICE="${DEVICE}"
           export FOX_BUILD_TYPE=Unofficial
-          export OF_MAINTAINER="${INPUT_MAINTAINER:-${GITHUB_REPOSITORY_OWNER}}"
+          export OF_MAINTAINER=yupdrugs
           export OUT_DIR TMPDIR="${TMP_DIR}" TEMP="${TMP_DIR}" TMP="${TMP_DIR}"
           export _JAVA_OPTIONS=-Xmx3g
-          export GOMEMLIMIT=5GiB GOGC=30 GOMAXPROCS=2
+          export GOMEMLIMIT=5GiB GOGC=30 GOMAXPROCS=1
           export USE_CCACHE=1
           export CCACHE_MAXSIZE=3G
           export CCACHE_COMPRESSLEVEL=1
@@ -201,9 +195,8 @@ jobs:
           lunch twrp_spes-bp2a-eng
           set -u
 
-          # 2 compile jobs plus a capped Soong Go runtime fit the standard
-          # hosted runner better than allowing Ninja to fan out freely.
-          mka -j2 adbd recoveryimage 2>&1 | tee "${GITHUB_WORKSPACE}/build.log"
+          # A single compile job keeps memory peaks low on the hosted runner.
+          mka -j1 adbd recoveryimage 2>&1 | tee "${GITHUB_WORKSPACE}/build.log"
 
       - name: Collect image and checksums
         env:

@@ -76,8 +76,8 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" "${BUILD_BASE}"
           test -w "${BUILD_BASE}"
 
-          # Android builds can exceed the runner's RAM. Reserve swap on the
-          # mount that is not used for the source and output trees.
+          # Keep source and build output on the roomier mount; place swap on
+          # the other mount so it does not compete with build I/O.
           if ! swapon --show --noheadings | grep -q .; then
             if [ "${SWAP_AVAIL:-0}" -ge 18 ]; then
               SWAP_FILE="${SWAP_DIR%/}/orangefox.swapfile"
@@ -93,6 +93,7 @@ jobs:
           echo "build_dir=${BUILD_BASE}/src" >> "${GITHUB_OUTPUT}"
           echo "out_dir=${BUILD_BASE}/out" >> "${GITHUB_OUTPUT}"
           echo "tmp_dir=${BUILD_BASE}/tmp" >> "${GITHUB_OUTPUT}"
+          echo "ccache_dir=${BUILD_BASE}/ccache" >> "${GITHUB_OUTPUT}"
           echo 'Disk space and memory after setup:'
           df -h
           free -h
@@ -102,8 +103,8 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-            aria2 bc bison build-essential ccache cpio curl flex \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex \
             g++-multilib gcc-multilib git git-lfs gnupg gperf \
             lib32ncurses5-dev lib32z1-dev libc6-dev-i386 libelf-dev \
             libgl1-mesa-dev liblz4-tool libncurses5 libssl-dev libx11-dev \
@@ -112,9 +113,14 @@ jobs:
             zlib1g-dev zstd
           sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
           sudo chmod 755 /usr/local/bin/repo
-          git config --global user.name 'OrangeFox CI'
-          git config --global user.email 'ci@localhost'
-          git config --global color.ui false
+
+      - name: Restore compiler cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.workspace.outputs.ccache_dir }}
+          key: ccache-${{ runner.os }}-orangefox-spes-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ runner.os }}-orangefox-spes-${{ github.ref_name }}-
 
       - name: Clone device tree
         env:
@@ -143,9 +149,9 @@ jobs:
           set -euo pipefail
           cd "${BUILD_DIR}"
           repo init --depth=1 -u https://gitlab.com/OrangeFox/Manifest.git -b "${MANIFEST_BRANCH}"
-          repo sync -c -j4 --no-clone-bundle --no-tags
-          # This run builds from the synced checkout only; discard repo metadata for space.
-          rm -rf "${BUILD_DIR}/.repo"
+          repo sync -c -j2 --no-clone-bundle --no-tags
+          # Keep .repo: project checkouts depend on its git metadata and
+          # alternates; deleting it can break version queries during builds.
           df -h
 
       - name: Stage spes tree and kernel
@@ -169,6 +175,7 @@ jobs:
           BUILD_DIR: ${{ steps.workspace.outputs.build_dir }}
           OUT_DIR: ${{ steps.workspace.outputs.out_dir }}
           TMP_DIR: ${{ steps.workspace.outputs.tmp_dir }}
+          CCACHE_DIR: ${{ steps.workspace.outputs.ccache_dir }}
           INPUT_MAINTAINER: ${{ inputs.maintainer }}
         shell: bash
         run: |
@@ -182,6 +189,11 @@ jobs:
           export OUT_DIR TMPDIR="${TMP_DIR}" TEMP="${TMP_DIR}" TMP="${TMP_DIR}"
           export _JAVA_OPTIONS=-Xmx3g
           export GOMEMLIMIT=5GiB GOGC=30 GOMAXPROCS=2
+          export USE_CCACHE=1
+          export CCACHE_MAXSIZE=3G
+          export CCACHE_COMPRESSLEVEL=1
+          ccache -M 3G
+          ccache -z
 
           # envsetup/lunch use unset variables internally.
           set +u
@@ -189,14 +201,11 @@ jobs:
           lunch twrp_spes-bp2a-eng
           set -u
 
-          # Keep compiler and linker peaks below the hosted runner's RAM limit.
-          # More parallel jobs caused the previous runs to be OOM-killed.
-          BUILD_JOBS=2
-          echo "Building with ${BUILD_JOBS} jobs"
-          mka -j"${BUILD_JOBS}" adbd recoveryimage 2>&1 | tee "${GITHUB_WORKSPACE}/build.log"
+          # 2 compile jobs plus a capped Soong Go runtime fit the standard
+          # hosted runner better than allowing Ninja to fan out freely.
+          mka -j2 adbd recoveryimage 2>&1 | tee "${GITHUB_WORKSPACE}/build.log"
 
       - name: Collect image and checksums
-        id: package
         env:
           OUT_DIR: ${{ steps.workspace.outputs.out_dir }}
         shell: bash
@@ -217,13 +226,12 @@ jobs:
           cp -p "${FILES[@]}" "${ARTIFACT_DIR}/"
           cd "${ARTIFACT_DIR}"
           shopt -s nullglob
-          PAYLOADS=(OrangeFox-*.img OrangeFox-*.zip OrangeFox-*.md5 recovery.img)
+          PAYLOADS=(OrangeFox-*.img OrangeFox-*.zip recovery.img)
           sha256sum "${PAYLOADS[@]}" > SHA256SUMS.txt
-          md5sum "${PAYLOADS[@]}" > MD5SUMS.txt
           ls -lh
 
       - name: Upload recovery artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: OrangeFox-spes-${{ github.run_number }}-${{ github.sha }}
           path: artifacts/*
@@ -231,9 +239,21 @@ jobs:
           retention-days: 14
           compression-level: 0
 
+      - name: Diagnostics
+        if: always()
+        env:
+          CCACHE_DIR: ${{ steps.workspace.outputs.ccache_dir }}
+        shell: bash
+        run: |
+          free -h || true
+          swapon --show || true
+          df -h || true
+          ccache -s || true
+          sudo dmesg | grep -iE 'out of memory|oom|killed process' | tail -30 || true
+
       - name: Upload build log if the job fails
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: OrangeFox-spes-build-log-${{ github.run_number }}
           path: build.log

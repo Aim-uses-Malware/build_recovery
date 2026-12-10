@@ -1,6 +1,8 @@
 name: Build OrangeFox (spes/spesn)
 
 on:
+  push:
+    branches: [AERA-16]
   workflow_dispatch:
     inputs:
       device_tree_repo:
@@ -119,8 +121,8 @@ jobs:
 
       - name: Clone device tree
         env:
-          DEVICE_TREE_REPO: ${{ inputs.device_tree_repo }}
-          DEVICE_TREE_BRANCH: ${{ inputs.device_tree_branch }}
+          DEVICE_TREE_REPO: ${{ inputs.device_tree_repo || 'Aim-uses-Malware/device_xiaomi_spes-Orangefox' }}
+          DEVICE_TREE_BRANCH: ${{ inputs.device_tree_branch || 'fox-16.0' }}
         shell: bash
         run: |
           set -euo pipefail

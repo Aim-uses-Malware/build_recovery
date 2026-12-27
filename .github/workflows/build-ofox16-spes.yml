@@ -73,18 +73,16 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" "${BUILD_BASE}"
           test -w "${BUILD_BASE}"
 
-          # Keep source and build output on the roomier mount; place swap on
-          # the other mount so it does not compete with build I/O.
-          if ! swapon --show --noheadings | grep -q .; then
-            if [ "${SWAP_AVAIL:-0}" -ge 18 ]; then
-              SWAP_FILE="${SWAP_DIR%/}/orangefox.swapfile"
-              sudo fallocate -l 16G "${SWAP_FILE}" || sudo dd if=/dev/zero of="${SWAP_FILE}" bs=1M count=16384 status=none
-              sudo chmod 600 "${SWAP_FILE}"
-              sudo mkswap "${SWAP_FILE}"
-              sudo swapon "${SWAP_FILE}"
-            else
-              echo "Not enough free space for 16G swap (${SWAP_AVAIL:-0}G available)" >&2
-            fi
+          # Always add our own 16G, even if the runner already has some swap.
+          # Keep it on the other mount so it does not compete with build I/O.
+          if [ "${SWAP_AVAIL:-0}" -ge 18 ]; then
+            SWAP_FILE="${SWAP_DIR%/}/orangefox.swapfile"
+            sudo fallocate -l 16G "${SWAP_FILE}" || sudo dd if=/dev/zero of="${SWAP_FILE}" bs=1M count=16384 status=none
+            sudo chmod 600 "${SWAP_FILE}"
+            sudo mkswap "${SWAP_FILE}"
+            sudo swapon "${SWAP_FILE}"
+          else
+            echo "::warning::Not enough free space for 16G swap (${SWAP_AVAIL:-0}G available)"
           fi
           sudo sysctl -w vm.swappiness=20 || true
           echo "build_dir=${BUILD_BASE}/src" >> "${GITHUB_OUTPUT}"
@@ -94,6 +92,7 @@ jobs:
           echo 'Disk space and memory after setup:'
           df -h
           free -h
+          swapon --show
 
       - name: Install Android build dependencies
         shell: bash
@@ -112,10 +111,11 @@ jobs:
           sudo chmod 755 /usr/local/bin/repo
 
       - name: Restore compiler cache
-        uses: actions/cache@v6
+        id: cache
+        uses: actions/cache/restore@v6
         with:
           path: ${{ steps.workspace.outputs.ccache_dir }}
-          key: ccache-${{ runner.os }}-orangefox-spes-${{ github.ref_name }}-${{ github.run_id }}
+          key: ccache-${{ runner.os }}-orangefox-spes-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             ccache-${{ runner.os }}-orangefox-spes-${{ github.ref_name }}-
 
@@ -168,6 +168,9 @@ jobs:
             "${BUILD_DIR}/hardware/qcom-caf/bootctrl"
 
       - name: Build recovery image
+        id: build
+        # Stop before the 6h job limit so the cache can still be saved.
+        timeout-minutes: 270
         env:
           BUILD_DIR: ${{ steps.workspace.outputs.build_dir }}
           OUT_DIR: ${{ steps.workspace.outputs.out_dir }}
@@ -186,6 +189,7 @@ jobs:
           export _JAVA_OPTIONS=-Xmx3g
           export GOMEMLIMIT=5GiB GOGC=30 GOMAXPROCS=1
           export USE_CCACHE=1
+          export CCACHE_EXEC=/usr/bin/ccache
           export CCACHE_MAXSIZE=3G
           export CCACHE_COMPRESSLEVEL=1
           ccache -M 3G
@@ -199,6 +203,13 @@ jobs:
 
           # A single compile job keeps memory peaks low on the hosted runner.
           mka -j1 adbd recoveryimage 2>&1 | tee "${GITHUB_WORKSPACE}/build.log"
+
+      - name: Save compiler cache
+        if: always() && steps.build.outcome != 'skipped'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.workspace.outputs.ccache_dir }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
       - name: Collect image and checksums
         env:
@@ -220,8 +231,7 @@ jobs:
           fi
           cp -p "${FILES[@]}" "${ARTIFACT_DIR}/"
           cd "${ARTIFACT_DIR}"
-          shopt -s nullglob
-          PAYLOADS=(OrangeFox-*.img OrangeFox-*.zip recovery.img)
+          PAYLOADS=(*.img *.zip)
           sha256sum "${PAYLOADS[@]}" > SHA256SUMS.txt
           ls -lh
 
@@ -250,7 +260,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v6
         with:
-          name: OrangeFox-spes-build-log-${{ github.run_number }}
+          name: OrangeFox-spes-build-log-${{ github.run_number }}-${{ github.run_attempt }}
           path: build.log
           if-no-files-found: ignore
           retention-days: 7

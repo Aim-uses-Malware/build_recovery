@@ -202,7 +202,7 @@ jobs:
           set -u
 
           # A single compile job keeps memory peaks low on the hosted runner.
-          mka -j1 adbd recoveryimage 2>&1 | tee "${GITHUB_WORKSPACE}/build.log"
+          mka -j24 adbd recoveryimage 2>&1 | tee "${GITHUB_WORKSPACE}/build.log"
 
       - name: Save compiler cache
         if: always() && steps.build.outcome != 'skipped'
